@@ -5,14 +5,40 @@ A super simple FastAPI application that allows students to view and sign up
 for extracurricular activities at Mergington High School.
 """
 
-from fastapi import FastAPI, HTTPException
+from fastapi import Depends, FastAPI, HTTPException, Request, Response
+from pydantic import BaseModel
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import RedirectResponse
 import os
 from pathlib import Path
 
+if __package__:
+    from .auth import (
+        SESSION_COOKIE,
+        SESSION_TTL_SECONDS,
+        authenticate_teacher,
+        create_session_token,
+        get_teacher_from_token,
+        require_teacher,
+    )
+else:
+    from auth import (
+        SESSION_COOKIE,
+        SESSION_TTL_SECONDS,
+        authenticate_teacher,
+        create_session_token,
+        get_teacher_from_token,
+        require_teacher,
+    )
+
 app = FastAPI(title="Mergington High School API",
               description="API for viewing and signing up for extracurricular activities")
+
+
+class TeacherCredentials(BaseModel):
+    username: str
+    password: str
+
 
 # Mount the static files directory
 current_dir = Path(__file__).parent
@@ -83,13 +109,53 @@ def root():
     return RedirectResponse(url="/static/index.html")
 
 
+@app.get("/auth/status")
+def get_auth_status(request: Request):
+    username = get_teacher_from_token(request.cookies.get(SESSION_COOKIE))
+    return {"authenticated": username is not None, "username": username}
+
+
+@app.post("/auth/login")
+def login_teacher(
+    credentials: TeacherCredentials, request: Request, response: Response
+):
+    if not authenticate_teacher(credentials.username, credentials.password):
+        raise HTTPException(status_code=401, detail="Invalid username or password")
+
+    response.set_cookie(
+        key=SESSION_COOKIE,
+        value=create_session_token(credentials.username),
+        max_age=SESSION_TTL_SECONDS,
+        httponly=True,
+        secure=request.scope.get("scheme") == "https",
+        samesite="lax",
+        path="/",
+    )
+    return {"authenticated": True, "username": credentials.username}
+
+
+@app.post("/auth/logout")
+def logout_teacher(response: Response):
+    response.delete_cookie(
+        key=SESSION_COOKIE,
+        httponly=True,
+        samesite="lax",
+        path="/",
+    )
+    return {"authenticated": False}
+
+
 @app.get("/activities")
 def get_activities():
     return activities
 
 
 @app.post("/activities/{activity_name}/signup")
-def signup_for_activity(activity_name: str, email: str):
+def signup_for_activity(
+    activity_name: str,
+    email: str,
+    _teacher: str = Depends(require_teacher),
+):
     """Sign up a student for an activity"""
     # Validate activity exists
     if activity_name not in activities:
@@ -111,7 +177,11 @@ def signup_for_activity(activity_name: str, email: str):
 
 
 @app.delete("/activities/{activity_name}/unregister")
-def unregister_from_activity(activity_name: str, email: str):
+def unregister_from_activity(
+    activity_name: str,
+    email: str,
+    _teacher: str = Depends(require_teacher),
+):
     """Unregister a student from an activity"""
     # Validate activity exists
     if activity_name not in activities:
